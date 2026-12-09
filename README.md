@@ -78,6 +78,15 @@ $ cargo build --release # just build
 $ cargo install --path . # build and install
 ```
 
+## Test
+
+```bash
+$ cargo test
+```
+
+The integration tests (`tests/integration.rs`) run the agent the way `git-lfs` does, including a real `git push` / `git lfs pull` of 400 files.
+`ssh` is replaced by a stand-in (`examples/fake_ssh.rs`) that counts how often it is started and serves SFTP from a temporary directory with the OpenSSH `sftp-server` found on the machine (set `SFTP_SERVER` if it is somewhere unusual; without one these tests are skipped). No network and no real server are involved.
+
 ## Cross build
 
 - from mac (arm64), build mac x64
