@@ -41,6 +41,7 @@ The agent writes a warning to its log when it is started without this setting.
 - **Skips what is already there**: before uploading, the size of the file on the server is checked; if it matches, nothing is sent.
 - **No half written files**: uploads go to `<oid>.tmp-<random>` and are renamed to `<oid>` only when complete.
 - **Reconnects**: when the connection drops, the agent waits and reconnects (after 5s, 10s, 20s, 40s and 60s), then repeats the interrupted file. After that it gives up and reports the error to `git-lfs`.
+- **Verifies downloads**: the SHA-256 of every downloaded file is compared with its oid before it is handed to `git-lfs`.
 
 ### Log
 

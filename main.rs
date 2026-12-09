@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use simple_home_dir::expand_tilde;
 
 // event json examples (https://github.com/git-lfs/git-lfs/blob/main/docs/custom-transfers.md)
@@ -500,7 +501,8 @@ impl Agent {
         Ok(false)
     }
 
-    /// Fetches `<dir>/<oid>` into a temporary file for git-lfs.
+    /// Fetches `<dir>/<oid>` into a temporary file and checks that its SHA-256
+    /// is the oid before handing it to git-lfs.
     fn download(&mut self, req: &Request) -> Result<Option<String>, String> {
         let (path, size) = self.retry(&format!("download {}", req.oid), |agent| {
             agent.download_once(&req.oid)
@@ -516,10 +518,10 @@ impl Agent {
             .tempfile()
             .map_err(fatal)?; // deleted again on every error path below
 
-        let out = tmp.as_file_mut();
+        let mut out = HashWriter { file: tmp.as_file_mut(), hasher: Sha256::new() };
         let size = if self.dest.local {
             let mut src = File::open(PathBuf::from(&self.dest.dir).join(oid)).map_err(fatal)?;
-            copy(&mut src, out).map_err(fatal)?
+            copy(&mut src, &mut out).map_err(fatal)?
         } else {
             let src = remote_join(&self.dest.dir, oid);
             let sftp = self.sftp();
@@ -528,12 +530,19 @@ impl Agent {
                 None => return Err(fatal(format!("{} is not on the server", src))),
             };
             let handle = sftp.open(&src, sftp::OPEN_READ)?;
-            let read = sftp.read_to(&handle, size, out, &mut |_| {});
+            let read = sftp.read_to(&handle, size, &mut out, &mut |_| {});
             if !matches!(&read, Err(e) if e.is_connection_lost()) {
                 sftp.close(&handle)?;
             }
             read?
         };
+        let got: String = out.hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+        if got != oid {
+            return Err(fatal(format!(
+                "SHA-256 mismatch: the file on the server is {} bytes with hash {}",
+                size, got
+            )));
+        }
         let (file, path) = tmp.keep().map_err(fatal)?;
         drop(file); // git-lfs moves the file, which needs it closed on Windows
         Ok((path.to_string_lossy().into_owned(), size))
@@ -558,6 +567,22 @@ impl Agent {
                 println!("{}", json!({"event": "complete", "oid": req.oid, "error": {"code": 1, "message": message}}));
             }
         }
+    }
+}
+
+struct HashWriter<'a> {
+    file: &'a mut File,
+    hasher: Sha256,
+}
+
+impl Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write_all(buf)?;
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
