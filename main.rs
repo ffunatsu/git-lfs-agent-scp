@@ -204,6 +204,33 @@ fn timestamp() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// progress
+
+/// Turns byte counts into git-lfs progress events. It never reports the same
+/// bytes twice, so a transfer restarted after a reconnect stays quiet until
+/// it passes the point it had already reached.
+struct Progress<'a> {
+    oid: &'a str,
+    reported: u64,
+    last: Option<Instant>,
+}
+
+impl Progress<'_> {
+    fn set(&mut self, so_far: u64, force: bool) {
+        let recent = self.last.is_some_and(|t| t.elapsed() < Duration::from_millis(100));
+        if so_far <= self.reported || (!force && recent) {
+            return;
+        }
+        println!(
+            "{}",
+            json!({"event": "progress", "oid": self.oid, "bytesSoFar": so_far, "bytesSinceLast": so_far - self.reported})
+        );
+        self.reported = so_far;
+        self.last = Some(Instant::now());
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ssh connection
 
 type Session = sftp::Sftp<BufReader<ChildStdout>, ChildStdin>;
@@ -350,6 +377,7 @@ struct Agent {
     dir_ready: bool,
     /// Temporary files of interrupted uploads, to delete once reconnected.
     stale: Vec<String>,
+    download_dir: Option<Option<PathBuf>>,
     stats: Stats,
 }
 
@@ -402,16 +430,17 @@ impl Agent {
     /// Stores the file as `<dir>/<oid>`. An object that is already there with
     /// the right size is left alone. New objects are written under a temporary
     /// name and renamed, so a half written file never has the final name.
-    fn upload(&mut self, req: &Request) -> Result<Option<String>, String> {
+    fn upload(&mut self, req: &Request, progress: &mut Progress) -> Result<Option<String>, String> {
         let path = req.path.as_deref().ok_or("upload request without a path")?;
         let size = fs::metadata(path).map_err(|e| format!("{}: {}", path, e))?.len();
         let skipped = self.retry(&format!("upload {}", req.oid), |agent| {
             if agent.dest.local {
-                agent.upload_local(path, &req.oid, size)
+                agent.upload_local(path, &req.oid, size, progress)
             } else {
-                agent.upload_remote(path, &req.oid, size)
+                agent.upload_remote(path, &req.oid, size, progress)
             }
         })?;
+        progress.set(size, true);
         if skipped {
             self.stats.skipped += 1;
         } else {
@@ -421,7 +450,7 @@ impl Agent {
         Ok(None)
     }
 
-    fn upload_remote(&mut self, path: &str, oid: &str, size: u64) -> Result<bool, Failure> {
+    fn upload_remote(&mut self, path: &str, oid: &str, size: u64, progress: &mut Progress) -> Result<bool, Failure> {
         while let Some(tmp) = self.stale.pop() {
             if let Err(e) = self.sftp().remove(&tmp) {
                 if e.is_connection_lost() {
@@ -442,7 +471,7 @@ impl Agent {
             self.dir_ready = true;
         }
         let tmp = format!("{}.tmp-{}", dst, unique_suffix());
-        let result = match self.put(path, &tmp, size) {
+        let result = match self.put(path, &tmp, size, progress) {
             Ok(()) => self.sftp().rename(&tmp, &dst),
             Err(e) => Err(e),
         };
@@ -455,11 +484,11 @@ impl Agent {
         Ok(false)
     }
 
-    fn put(&mut self, path: &str, tmp: &str, size: u64) -> sftp::Result<()> {
+    fn put(&mut self, path: &str, tmp: &str, size: u64, progress: &mut Progress) -> sftp::Result<()> {
         let mut src = File::open(path).map_err(sftp::Error::Local)?;
         let sftp = self.sftp();
         let handle = sftp.open(tmp, sftp::OPEN_WRITE | sftp::OPEN_CREAT | sftp::OPEN_TRUNC)?;
-        let written = sftp.write_from(&handle, &mut src, &mut |_| {});
+        let written = sftp.write_from(&handle, &mut src, &mut |n| progress.set(n, false));
         let closed = match &written {
             Err(e) if e.is_connection_lost() => Ok(()),
             _ => sftp.close(&handle),
@@ -479,7 +508,7 @@ impl Agent {
         }
     }
 
-    fn upload_local(&mut self, path: &str, oid: &str, size: u64) -> Result<bool, Failure> {
+    fn upload_local(&mut self, path: &str, oid: &str, size: u64, progress: &mut Progress) -> Result<bool, Failure> {
         let dir = PathBuf::from(&self.dest.dir);
         let dst = dir.join(oid);
         if fs::metadata(&dst).map(|m| m.is_file() && m.len() == size).unwrap_or(false) {
@@ -490,7 +519,7 @@ impl Agent {
         let copied = (|| {
             let mut src = File::open(path)?;
             let mut out = File::create(&tmp)?;
-            copy(&mut src, &mut out)?;
+            copy(&mut src, &mut out, &mut |n| progress.set(n, false))?;
             drop(out);
             fs::rename(&tmp, &dst)
         })();
@@ -503,25 +532,30 @@ impl Agent {
 
     /// Fetches `<dir>/<oid>` into a temporary file and checks that its SHA-256
     /// is the oid before handing it to git-lfs.
-    fn download(&mut self, req: &Request) -> Result<Option<String>, String> {
+    fn download(&mut self, req: &Request, progress: &mut Progress) -> Result<Option<String>, String> {
+        let dir = self.download_dir();
         let (path, size) = self.retry(&format!("download {}", req.oid), |agent| {
-            agent.download_once(&req.oid)
+            agent.download_once(&req.oid, dir.as_ref(), progress)
         })?;
+        progress.set(size, true);
         self.stats.downloaded += 1;
         self.stats.bytes += size;
         Ok(Some(path))
     }
 
-    fn download_once(&mut self, oid: &str) -> Result<(String, u64), Failure> {
-        let mut tmp = tempfile::Builder::new()
-            .prefix("git-lfs-agent-scp-")
-            .tempfile()
-            .map_err(fatal)?; // deleted again on every error path below
+    fn download_once(&mut self, oid: &str, dir: Option<&PathBuf>, progress: &mut Progress) -> Result<(String, u64), Failure> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("git-lfs-agent-scp-");
+        let mut tmp = match dir {
+            Some(dir) => builder.tempfile_in(dir),
+            None => builder.tempfile(),
+        }
+        .map_err(fatal)?; // deleted again on every error path below
 
         let mut out = HashWriter { file: tmp.as_file_mut(), hasher: Sha256::new() };
         let size = if self.dest.local {
             let mut src = File::open(PathBuf::from(&self.dest.dir).join(oid)).map_err(fatal)?;
-            copy(&mut src, &mut out).map_err(fatal)?
+            copy(&mut src, &mut out, &mut |n| progress.set(n, false)).map_err(fatal)?
         } else {
             let src = remote_join(&self.dest.dir, oid);
             let sftp = self.sftp();
@@ -530,7 +564,7 @@ impl Agent {
                 None => return Err(fatal(format!("{} is not on the server", src))),
             };
             let handle = sftp.open(&src, sftp::OPEN_READ)?;
-            let read = sftp.read_to(&handle, size, &mut out, &mut |_| {});
+            let read = sftp.read_to(&handle, size, &mut out, &mut |n| progress.set(n, false));
             if !matches!(&read, Err(e) if e.is_connection_lost()) {
                 sftp.close(&handle)?;
             }
@@ -548,14 +582,34 @@ impl Agent {
         Ok((path.to_string_lossy().into_owned(), size))
     }
 
+    /// Prefers the repository's own lfs/tmp so that git-lfs can move the
+    /// result into place with a rename even when the system temp directory is
+    /// on another drive. None means the system temp directory.
+    fn download_dir(&mut self) -> Option<PathBuf> {
+        if self.download_dir.is_none() {
+            let dir = Command::new("git")
+                .args(["rev-parse", "--git-path", "lfs/tmp"])
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+                .and_then(|dir| std::path::absolute(dir).ok())
+                .filter(|dir| fs::create_dir_all(dir).is_ok());
+            self.download_dir = Some(dir);
+        }
+        self.download_dir.clone().flatten()
+    }
+
     fn transfer(&mut self, req: &Request) {
+        let mut progress = Progress { oid: &req.oid, reported: 0, last: None };
         let valid = req.oid.len() == 64 && req.oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         let result = if !valid {
             Err(format!("invalid oid {:?}", req.oid))
         } else if req.event == "upload" {
-            self.upload(req)
+            self.upload(req, &mut progress)
         } else {
-            self.download(req)
+            self.download(req, &mut progress)
         };
         match result {
             Ok(Some(path)) => println!("{}", json!({"event": "complete", "oid": req.oid, "path": path})),
@@ -586,8 +640,18 @@ impl Write for HashWriter<'_> {
     }
 }
 
-fn copy(src: &mut dyn Read, dst: &mut dyn Write) -> io::Result<u64> {
-    io::copy(src, dst)
+fn copy(src: &mut dyn Read, dst: &mut dyn Write, progress: &mut dyn FnMut(u64)) -> io::Result<u64> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            return Ok(total);
+        }
+        dst.write_all(&buf[..n])?;
+        total += n as u64;
+        progress(total);
+    }
 }
 
 fn unique_suffix() -> String {
@@ -683,6 +747,7 @@ fn main() {
         connects: 0,
         dir_ready: false,
         stale: Vec::new(),
+        download_dir: None,
         stats: Stats::default(),
     };
     let started = Instant::now();
