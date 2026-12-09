@@ -38,6 +38,8 @@ The agent writes a warning to its log when it is started without this setting.
 ## What the agent does
 
 - **One connection**: all uploads / downloads of a session share one ssh connection.
+- **Skips what is already there**: before uploading, the size of the file on the server is checked; if it matches, nothing is sent.
+- **No half written files**: uploads go to `<oid>.tmp-<random>` and are renamed to `<oid>` only when complete.
 
 ### Log
 
@@ -57,6 +59,7 @@ Every line starts with a UTC timestamp and the process id of the agent. The same
 - The server must offer the SFTP subsystem (every stock OpenSSH server does).
 - Authentication has to work without typing into the agent: use a key with `ssh-agent`, or a key without passphrase. Check with `ssh -s $HOST sftp </dev/null`.
 - On Windows a destination like `x:/dir` (one letter before the colon) is a drive path, as with `scp`.
+- If the agent is killed in the middle of an upload, a `<oid>.tmp-*` file can stay on the server. It is safe to delete.
 
 ## Install
 

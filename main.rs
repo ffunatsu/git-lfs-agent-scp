@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -309,6 +310,7 @@ fn reap(mut child: Child, tail: &Mutex<Vec<u8>>, stderr_done: &mpsc::Receiver<()
 #[derive(Default)]
 struct Stats {
     uploaded: u64,
+    skipped: u64,
     downloaded: u64,
     failed: u64,
     bytes: u64,
@@ -343,31 +345,57 @@ impl Agent {
         self.conn.take().map_or_else(|| "not connected".to_string(), Conn::close)
     }
 
-    /// Stores the file as `<dir>/<oid>`.
+    /// Stores the file as `<dir>/<oid>`. An object that is already there with
+    /// the right size is left alone. New objects are written under a temporary
+    /// name and renamed, so a half written file never has the final name.
     fn upload(&mut self, req: &Request) -> Result<Option<String>, String> {
         let path = req.path.as_deref().ok_or("upload request without a path")?;
         let size = fs::metadata(path).map_err(|e| format!("{}: {}", path, e))?.len();
         self.connect()?;
-        if self.dest.local {
-            self.upload_local(path, &req.oid)?;
+        let skipped = if self.dest.local {
+            self.upload_local(path, &req.oid, size)?
         } else {
-            self.upload_remote(path, &req.oid, size).map_err(|e| e.to_string())?;
+            self.upload_remote(path, &req.oid, size).map_err(|e| e.to_string())?
+        };
+        if skipped {
+            self.stats.skipped += 1;
+        } else {
+            self.stats.uploaded += 1;
+            self.stats.bytes += size;
         }
-        self.stats.uploaded += 1;
-        self.stats.bytes += size;
         Ok(None)
     }
 
-    fn upload_remote(&mut self, path: &str, oid: &str, size: u64) -> sftp::Result<()> {
+    fn upload_remote(&mut self, path: &str, oid: &str, size: u64) -> sftp::Result<bool> {
+        let dst = remote_join(&self.dest.dir, oid);
+        if let Some(attrs) = self.sftp().stat(&dst)? {
+            if attrs.is_regular_file() && attrs.size == Some(size) {
+                return Ok(true);
+            }
+        }
         if !self.dir_ready {
             let dir = self.dest.dir.clone();
             self.sftp().mkdir_all(&dir)?;
             self.dir_ready = true;
         }
-        let dst = remote_join(&self.dest.dir, oid);
+        let tmp = format!("{}.tmp-{}", dst, unique_suffix());
+        let result = match self.put(path, &tmp, size) {
+            Ok(()) => self.sftp().rename(&tmp, &dst),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            if !e.is_connection_lost() {
+                let _ = self.sftp().remove(&tmp);
+            }
+            return Err(e);
+        }
+        Ok(false)
+    }
+
+    fn put(&mut self, path: &str, tmp: &str, size: u64) -> sftp::Result<()> {
         let mut src = File::open(path).map_err(sftp::Error::Local)?;
         let sftp = self.sftp();
-        let handle = sftp.open(&dst, sftp::OPEN_WRITE | sftp::OPEN_CREAT | sftp::OPEN_TRUNC)?;
+        let handle = sftp.open(tmp, sftp::OPEN_WRITE | sftp::OPEN_CREAT | sftp::OPEN_TRUNC)?;
         let written = sftp.write_from(&handle, &mut src, &mut |_| {});
         let closed = match &written {
             Err(e) if e.is_connection_lost() => Ok(()),
@@ -379,16 +407,35 @@ impl Agent {
             let message = format!("file changed during upload: sent {} of {} bytes", sent, size);
             return Err(sftp::Error::Local(io::Error::other(message)));
         }
-        Ok(())
+        match sftp.stat(tmp)? {
+            Some(attrs) if attrs.size == Some(size) => Ok(()),
+            other => Err(sftp::Error::Status {
+                code: 4,
+                message: format!("server has {:?} of {} bytes", other.and_then(|a| a.size).unwrap_or(0), size),
+            }),
+        }
     }
 
-    fn upload_local(&mut self, path: &str, oid: &str) -> Result<(), String> {
+    fn upload_local(&mut self, path: &str, oid: &str, size: u64) -> Result<bool, String> {
         let dir = PathBuf::from(&self.dest.dir);
+        let dst = dir.join(oid);
+        if fs::metadata(&dst).map(|m| m.is_file() && m.len() == size).unwrap_or(false) {
+            return Ok(true);
+        }
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut src = File::open(path).map_err(|e| e.to_string())?;
-        let mut out = File::create(dir.join(oid)).map_err(|e| e.to_string())?;
-        copy(&mut src, &mut out).map_err(|e| e.to_string())?;
-        Ok(())
+        let tmp = dir.join(format!("{}.tmp-{}", oid, unique_suffix()));
+        let copied = (|| {
+            let mut src = File::open(path)?;
+            let mut out = File::create(&tmp)?;
+            copy(&mut src, &mut out)?;
+            drop(out);
+            fs::rename(&tmp, &dst)
+        })();
+        if let Err(e) = copied {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(false)
     }
 
     /// Fetches `<dir>/<oid>` into a temporary file for git-lfs.
@@ -453,6 +500,12 @@ impl Agent {
 
 fn copy(src: &mut dyn Read, dst: &mut dyn Write) -> io::Result<u64> {
     io::copy(src, dst)
+}
+
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    format!("{:x}-{:x}-{:x}", std::process::id(), nanos, COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
 // ---------------------------------------------------------------------------
@@ -567,11 +620,12 @@ fn main() {
 
     agent.disconnect();
     let s = &agent.stats;
-    if s.uploaded + s.downloaded + s.failed > 0 {
+    if s.uploaded + s.skipped + s.downloaded + s.failed > 0 {
         agent.log.log(&format!(
-            "session done in {:.3}s: uploaded {}, downloaded {}, failed {}, {} bytes, ssh connections {}",
+            "session done in {:.3}s: uploaded {}, already on server {}, downloaded {}, failed {}, {} bytes, ssh connections {}",
             started.elapsed().as_secs_f64(),
             s.uploaded,
+            s.skipped,
             s.downloaded,
             s.failed,
             s.bytes,
