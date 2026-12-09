@@ -1,3 +1,7 @@
+// Not used yet; the transfer code switches to it in the next commit.
+#[allow(dead_code)]
+mod sftp;
+
 use std::env;
 use std::io::{self, BufRead};
 use std::fs::{self, File, OpenOptions};
