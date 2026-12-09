@@ -1,128 +1,134 @@
-// Not used yet; the transfer code switches to it in the next commit.
-#[allow(dead_code)]
+//! git-lfs custom transfer agent that keeps LFS objects in a plain directory
+//! on a server reachable over ssh.
+//!
+//! One agent process starts the system `ssh` exactly once (`ssh -s <host>
+//! sftp`) and transfers every object of the session over that connection.
+
 mod sftp;
 
 use std::env;
-use std::io::{self, BufRead};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
-use std::process::Command;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-
+use serde::Deserialize;
+use serde_json::json;
 use simple_home_dir::expand_tilde;
 
-// event json examples
+// event json examples (https://github.com/git-lfs/git-lfs/blob/main/docs/custom-transfers.md)
 // init
 // { "event": "init", "operation": "download", "remote": "origin", "concurrent": true, "concurrenttransfers": 3 }
 // upload
-// { "event": "upload", "oid": "bf3e3e2af9366a3b704ae0c31de5afa64193ebabffde2091936ad2e7510bc03a", "size": 346232, "path": "/path/to/file.png", "action": { "href": "nfs://server/path", "header": { "key": "value" } } }
+// { "event": "upload", "oid": "bf3e3e2af9366a3b704ae0c31de5afa64193ebabffde2091936ad2e7510bc03a", "size": 346232, "path": "/path/to/file.png", "action": null }
 // download
-// { "event": "download", "oid": "22ab5f63670800cc7be06dbed816012b0dc411e774754c7579467d2536a9cf3e", "size": 21245, "action": { "href": "nfs://server/path", "header": { "key": "value" } } }
+// { "event": "download", "oid": "22ab5f63670800cc7be06dbed816012b0dc411e774754c7579467d2536a9cf3e", "size": 21245, "action": null }
+// terminate
+// { "event": "terminate" }
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Request {
+    event: String,
+    concurrent: bool,
+    concurrenttransfers: u64,
+    oid: String,
+    path: Option<String>,
+}
 
 const MAX_LOG_SIZE: u64 = 1024 * 1024;
 
-#[derive(Serialize, Deserialize, Debug)]
-struct EventInit {
-    event: String,
-    operation: String,
-    remote: String,
-    concurrent: bool,
-    concurrenttransfers: u64,
+// ---------------------------------------------------------------------------
+// destination
+
+/// Where the LFS objects live: a directory on an ssh host, or a local
+/// directory (anything scp would treat as a local path).
+#[derive(Debug, PartialEq, Clone)]
+struct Destination {
+    local: bool,
+    /// Passed to ssh as is; may be `user@host` or an alias from ~/.ssh/config.
+    host: String,
+    /// Only set by the `scp://` form.
+    port: Option<String>,
+    dir: String,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-struct EventTerminate {
-    event: String,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct EventUpload {
-    event: String,
-    oid: String,
-    size: u64,
-    path: String,
-    action: Option<Action>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct EventDownload {
-    event: String,
-    oid: String,
-    size: u64,
-    action: Option<Action>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct Action {
-    href: String,
-    header: Header,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct Header {
-    key: String,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(untagged)]
-enum Event {
-    Init(EventInit),
-    Upload(EventUpload),
-    Download(EventDownload),
-    Terminate(EventTerminate),
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct DownloadResponse {
-    event: String,
-    oid: String,
-    path: String,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct UploadResponse {
-    event: String,
-    oid: String
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct EmptyResponse {}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct ErrorResponse {
-    event: String,
-    oid: String,
-    error: Error
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct Error {
-    code: u64,
-    message: String,
-}
-
-enum Response {
-    Download(DownloadResponse),
-    Upload(UploadResponse),
-    Empty(EmptyResponse),
-    Error(ErrorResponse),
-}
-
-
-fn respond(obj: Response) {
-    // let json = serde_json::to_string(&obj).unwrap()
-    // println!("{}", json);
-    let json = match obj {
-        Response::Download(download_response) => serde_json::to_string(&download_response).unwrap(),
-        Response::Upload(upload_response) => serde_json::to_string(&upload_response).unwrap(),
-        Response::Empty(empty_response) => serde_json::to_string(&empty_response).unwrap(),
-        Response::Error(error_response) => serde_json::to_string(&error_response).unwrap(),
+fn parse_destination(arg: &str) -> Result<Destination, String> {
+    let s = arg.trim();
+    if s.is_empty() {
+        return Err("no destination given".to_string());
+    }
+    let local = |dir: &str| Destination { local: true, host: String::new(), port: None, dir: dir.to_string() };
+    if let Some(rest) = s.strip_prefix("scp://") {
+        let (hostport, dir) = rest.split_once('/').unwrap_or((rest, ""));
+        // A port is what follows the last colon, unless that colon is inside [ipv6].
+        let (host, port) = match hostport.rfind(':') {
+            Some(i) if !hostport[i..].contains(']') => (&hostport[..i], Some(hostport[i + 1..].to_string())),
+            _ => (hostport, None),
+        };
+        let host = strip_brackets(host);
+        if host.is_empty() {
+            return Err(format!("no host in {:?}", s));
+        }
+        return Ok(Destination { local: false, host, port, dir: remote_dir(dir) });
+    }
+    if is_windows_drive_path(s) {
+        return Ok(local(s));
+    }
+    // Same rule as scp: a colon before any slash separates host and path.
+    let colon = match s.find("]:") {
+        Some(i) if s.starts_with('[') || s[..i].contains("@[") => Some(i + 1),
+        _ => s.find(':').filter(|&i| i > 0 && !s[..i].contains(['/', '\\'])),
     };
+    match colon {
+        Some(i) => Ok(Destination { local: false, host: strip_brackets(&s[..i]), port: None, dir: remote_dir(&s[i + 1..]) }),
+        None => Ok(local(s)),
+    }
+}
 
-    println!("{}", json);
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    cfg!(windows)
+        && b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\')
+}
+
+/// Turns `user@[::1]` into `user@::1`, which is what ssh wants.
+fn strip_brackets(h: &str) -> String {
+    let (user, host) = match h.split_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, h),
+    };
+    let host = host.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(host);
+    match user {
+        Some(u) => format!("{}@{}", u, host),
+        None => host.to_string(),
+    }
+}
+
+/// Relative paths are relative to the home directory, where an SFTP session starts.
+fn remote_dir(p: &str) -> String {
+    let p = if p == "~" { "" } else { p.strip_prefix("~/").unwrap_or(p) };
+    let absolute = p.starts_with('/');
+    let parts: Vec<&str> = p.split('/').filter(|x| !x.is_empty() && *x != ".").collect();
+    match (absolute, parts.is_empty()) {
+        (true, _) => format!("/{}", parts.join("/")),
+        (false, true) => ".".to_string(),
+        (false, false) => parts.join("/"),
+    }
+}
+
+fn remote_join(dir: &str, name: &str) -> String {
+    match dir {
+        "." => name.to_string(),
+        "/" => format!("/{}", name),
+        _ => format!("{}/{}", dir, name),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -194,14 +200,294 @@ fn timestamp() -> String {
     )
 }
 
-fn get_event (ev: &Event) -> String {
-    match ev {
-        Event::Init(_) => "init".to_string(),
-        Event::Terminate(_) => "terminate".to_string(),
-        Event::Upload(_) => "upload".to_string(),
-        Event::Download(_) => "download".to_string(),
+// ---------------------------------------------------------------------------
+// ssh connection
+
+type Session = sftp::Sftp<BufReader<ChildStdout>, ChildStdin>;
+
+/// One running `ssh -s <host> sftp` and the SFTP session on its stdin/stdout.
+/// Connecting, authentication, ~/.ssh/config and known_hosts checks are all
+/// left to that ssh.
+struct Conn {
+    child: Child,
+    sftp: Session,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_done: mpsc::Receiver<()>,
+}
+
+impl Conn {
+    fn open(ssh: &str, extra_args: &[String], dest: &Destination) -> Result<Conn, String> {
+        let mut cmd = Command::new(ssh);
+        // ssh uses the first value it sees for an option, so user supplied
+        // arguments go first and win over the defaults below.
+        cmd.args(extra_args).args([
+            "-oForwardX11=no",
+            "-oForwardAgent=no",
+            "-oPermitLocalCommand=no",
+            "-oClearAllForwardings=yes",
+            // Notice a dead connection instead of hanging forever.
+            "-oConnectTimeout=30",
+            "-oServerAliveInterval=15",
+            "-oServerAliveCountMax=4",
+        ]);
+        if let Some(port) = &dest.port {
+            cmd.args(["-p", port]);
+        }
+        cmd.args(["-s", "--", &dest.host, "sftp"]);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("cannot start {:?}: {}", ssh, e))?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+
+        // Pass ssh's stderr through and remember the end of it for error messages.
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, stderr_done) = mpsc::channel();
+        let tail = Arc::clone(&stderr_tail);
+        thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = stderr.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = io::stderr().write_all(&buf[..n]);
+                let mut tail = tail.lock().unwrap();
+                tail.extend_from_slice(&buf[..n]);
+                if tail.len() > 2048 {
+                    let cut = tail.len() - 2048;
+                    tail.drain(..cut);
+                }
+            }
+            let _ = done_tx.send(());
+        });
+
+        match sftp::Sftp::new(BufReader::new(stdout), stdin) {
+            Ok(sftp) => Ok(Conn { child, sftp, stderr_tail, stderr_done }),
+            Err(e) => {
+                let how = reap(child, &stderr_tail, &stderr_done);
+                Err(format!("cannot open sftp session on {}: {} ({})", dest.host, e, how))
+            }
+        }
+    }
+
+    /// Ends the session and tells how ssh went down, for error messages.
+    fn close(self) -> String {
+        let Conn { child, sftp, stderr_tail, stderr_done } = self;
+        drop(sftp); // closes ssh's stdin, which makes it exit
+        reap(child, &stderr_tail, &stderr_done)
     }
 }
+
+fn reap(mut child: Child, tail: &Mutex<Vec<u8>>, stderr_done: &mpsc::Receiver<()>) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+    let _ = stderr_done.recv_timeout(Duration::from_secs(1));
+    let said = String::from_utf8_lossy(&tail.lock().unwrap()).split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut message = match status {
+        Some(s) if s.success() => "ssh exited".to_string(),
+        Some(s) => format!("ssh: {}", s),
+        None => "ssh was killed".to_string(),
+    };
+    if !said.is_empty() {
+        message = format!("{}: {}", message, said);
+    }
+    message
+}
+
+// ---------------------------------------------------------------------------
+// agent
+
+#[derive(Default)]
+struct Stats {
+    uploaded: u64,
+    downloaded: u64,
+    failed: u64,
+    bytes: u64,
+}
+
+struct Agent {
+    dest: Destination,
+    ssh: String,
+    ssh_args: Vec<String>,
+    log: Logger,
+    conn: Option<Conn>,
+    connects: u32,
+    dir_ready: bool,
+    stats: Stats,
+}
+
+impl Agent {
+    fn sftp(&mut self) -> &mut Session {
+        &mut self.conn.as_mut().expect("connected").sftp
+    }
+
+    fn connect(&mut self) -> Result<(), String> {
+        if self.dest.local || self.conn.is_some() {
+            return Ok(());
+        }
+        self.connects += 1;
+        self.conn = Some(Conn::open(&self.ssh, &self.ssh_args, &self.dest)?);
+        Ok(())
+    }
+
+    fn disconnect(&mut self) -> String {
+        self.conn.take().map_or_else(|| "not connected".to_string(), Conn::close)
+    }
+
+    /// Stores the file as `<dir>/<oid>`.
+    fn upload(&mut self, req: &Request) -> Result<Option<String>, String> {
+        let path = req.path.as_deref().ok_or("upload request without a path")?;
+        let size = fs::metadata(path).map_err(|e| format!("{}: {}", path, e))?.len();
+        self.connect()?;
+        if self.dest.local {
+            self.upload_local(path, &req.oid)?;
+        } else {
+            self.upload_remote(path, &req.oid, size).map_err(|e| e.to_string())?;
+        }
+        self.stats.uploaded += 1;
+        self.stats.bytes += size;
+        Ok(None)
+    }
+
+    fn upload_remote(&mut self, path: &str, oid: &str, size: u64) -> sftp::Result<()> {
+        if !self.dir_ready {
+            let dir = self.dest.dir.clone();
+            self.sftp().mkdir_all(&dir)?;
+            self.dir_ready = true;
+        }
+        let dst = remote_join(&self.dest.dir, oid);
+        let mut src = File::open(path).map_err(sftp::Error::Local)?;
+        let sftp = self.sftp();
+        let handle = sftp.open(&dst, sftp::OPEN_WRITE | sftp::OPEN_CREAT | sftp::OPEN_TRUNC)?;
+        let written = sftp.write_from(&handle, &mut src, &mut |_| {});
+        let closed = match &written {
+            Err(e) if e.is_connection_lost() => Ok(()),
+            _ => sftp.close(&handle),
+        };
+        let sent = written?;
+        closed?;
+        if sent != size {
+            let message = format!("file changed during upload: sent {} of {} bytes", sent, size);
+            return Err(sftp::Error::Local(io::Error::other(message)));
+        }
+        Ok(())
+    }
+
+    fn upload_local(&mut self, path: &str, oid: &str) -> Result<(), String> {
+        let dir = PathBuf::from(&self.dest.dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut src = File::open(path).map_err(|e| e.to_string())?;
+        let mut out = File::create(dir.join(oid)).map_err(|e| e.to_string())?;
+        copy(&mut src, &mut out).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Fetches `<dir>/<oid>` into a temporary file for git-lfs.
+    fn download(&mut self, req: &Request) -> Result<Option<String>, String> {
+        self.connect()?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix("git-lfs-agent-scp-")
+            .tempfile()
+            .map_err(|e| e.to_string())?; // deleted again on every error path below
+        let size = if self.dest.local {
+            let mut src = File::open(PathBuf::from(&self.dest.dir).join(&req.oid)).map_err(|e| e.to_string())?;
+            copy(&mut src, tmp.as_file_mut()).map_err(|e| e.to_string())?
+        } else {
+            self.download_remote(&req.oid, tmp.as_file_mut()).map_err(|e| e.to_string())?
+        };
+        let (file, path) = tmp.keep().map_err(|e| e.to_string())?;
+        drop(file); // git-lfs moves the file, which needs it closed on Windows
+        self.stats.downloaded += 1;
+        self.stats.bytes += size;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    }
+
+    fn download_remote(&mut self, oid: &str, out: &mut File) -> sftp::Result<u64> {
+        let src = remote_join(&self.dest.dir, oid);
+        let sftp = self.sftp();
+        let size = match sftp.stat(&src)? {
+            Some(attrs) => attrs.size.unwrap_or(0),
+            None => {
+                let message = format!("{} is not on the server", src);
+                return Err(sftp::Error::Status { code: sftp::FX_NO_SUCH_FILE, message });
+            }
+        };
+        let handle = sftp.open(&src, sftp::OPEN_READ)?;
+        let read = sftp.read_to(&handle, size, out, &mut |_| {});
+        if !matches!(&read, Err(e) if e.is_connection_lost()) {
+            sftp.close(&handle)?;
+        }
+        read
+    }
+
+    fn transfer(&mut self, req: &Request) {
+        let valid = req.oid.len() == 64 && req.oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let result = if !valid {
+            Err(format!("invalid oid {:?}", req.oid))
+        } else if req.event == "upload" {
+            self.upload(req)
+        } else {
+            self.download(req)
+        };
+        match result {
+            Ok(Some(path)) => println!("{}", json!({"event": "complete", "oid": req.oid, "path": path})),
+            Ok(None) => println!("{}", json!({"event": "complete", "oid": req.oid})),
+            Err(message) => {
+                self.stats.failed += 1;
+                self.log.log(&format!("{} {} failed: {}", req.event, req.oid, message));
+                let message = format!("{} failed: {}", req.event, message);
+                println!("{}", json!({"event": "complete", "oid": req.oid, "error": {"code": 1, "message": message}}));
+            }
+        }
+    }
+}
+
+fn copy(src: &mut dyn Read, dst: &mut dyn Write) -> io::Result<u64> {
+    io::copy(src, dst)
+}
+
+// ---------------------------------------------------------------------------
+// settings from the environment
+
+/// Splits on spaces; double quotes keep a value with spaces together.
+fn split_args(s: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let (mut quoted, mut started) = (false, false);
+    for c in s.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            ' ' | '\t' if !quoted => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            _ => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        args.push(current);
+    }
+    args
+}
+
+// ---------------------------------------------------------------------------
 
 fn main() {
     // get args
@@ -212,103 +498,141 @@ fn main() {
     // show help version
     if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
         println!("git-lfs-agent-scp v{}", VERSION);
-        println!("Usage: git-lfs-agent-scp <scp args>");
-        // exit
+        println!("Usage: git-lfs-agent-scp <destination>");
+        println!("  <destination> is [user@]host:path, scp://[user@]host[:port]/path, or a local directory");
         std::process::exit(0);
 
     // show version
     } else if args.len() == 2 && (args[1] == "-v" || args[1] == "--version") {
         println!("git-lfs-agent-scp v{}", VERSION);
-        // exit
         std::process::exit(0);
     }
 
-    let scp_args = &args[1..];
-    let scp_arg_str = scp_args.join(" ");
     let log = Logger::open();
+    let dest = match parse_destination(&args[1..].join(" ")) {
+        Ok(dest) => dest,
+        Err(e) => {
+            log.log(&format!("bad arguments {:?}: {}", &args[1..], e));
+            std::process::exit(2);
+        }
+    };
+
+    let mut agent = Agent {
+        dest,
+        ssh: env::var("GIT_LFS_AGENT_SCP_SSH").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "ssh".to_string()),
+        ssh_args: split_args(&env::var("GIT_LFS_AGENT_SCP_SSH_ARGS").unwrap_or_default()),
+        log,
+        conn: None,
+        connects: 0,
+        dir_ready: false,
+        stats: Stats::default(),
+    };
+    let started = Instant::now();
 
     // read stdin
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let line = line.unwrap();
-        let obj:Event = serde_json::from_str(&line).unwrap();
-        let event = get_event(&obj);
-
-        // // write to log for debug (with typename of obj)
-        // let mut log_file = get_log_file();
-        // log_file.write_all(format!("{}: {}\n", event, line).as_bytes()).unwrap();
-
-        if event == "init" {
-            respond(Response::Empty(EmptyResponse {}));
-        } else if event == "terminate" {
-            // pass
-        } else if event == "upload" {
-            let ev = match obj {
-                Event::Upload(ref e) => e,
-                _ => panic!("invalid event"),
-            };
-            // call scp to upload file
-            let src_path = &ev.path;
-            // let dst_path = Path::new(&scp_arg_str).join(&ev.oid);
-            let sep = "/";
-            let dst_path = format!("{}{}{}", &scp_arg_str, sep, &ev.oid);
-            let cmd = Command::new("scp")
-                .arg(src_path)
-                .arg(dst_path)
-                .output()
-                .expect("failed to execute process");
-            if cmd.status.success() {
-                respond(Response::Upload(UploadResponse {
-                    event: "complete".to_string(),
-                    oid: ev.oid.clone(),
-                }));
-            } else {
-                respond(Response::Error(ErrorResponse {
-                    event: "complete".to_string(),
-                    oid: ev.oid.clone(),
-                    error: Error {
-                        code: 1,
-                        message: "Upload failed".to_string(),
-                    },
-                }));
-
-                log.log(&format!("upload failed: {:?} ( request json: {:?})", cmd, ev));
-            }
-        } else if event == "download" {
-            let ev = match obj {
-                Event::Download(e) => e,
-                _ => panic!("invalid event"),
-            };
-            // call scp to download file
-            let (_tmp_file, tmp_path_buf) = tempfile::NamedTempFile::new().unwrap().keep().unwrap();
-            let tmp_path = tmp_path_buf.to_str().unwrap();
-
-            let sep = "/";
-            // let src_path = Path::new(&scp_arg_str).join(&ev.oid);
-            let src_path = format!("{}{}{}", &scp_arg_str, sep, &ev.oid);
-            let cmd = Command::new("scp")
-                .arg(src_path)
-                .arg(tmp_path)
-                .output()
-                .expect("failed to execute process");
-            if cmd.status.success() {
-                respond(Response::Download(DownloadResponse {
-                    event: "complete".to_string(),
-                    oid: ev.oid.clone(),
-                    path: tmp_path.to_string(),
-                }));
-            } else {
-                respond(Response::Error(ErrorResponse {
-                    event: "complete".to_string(),
-                    oid: ev.oid.clone(),
-                    error: Error {
-                        code: 1,
-                        message: "Download failed".to_string(),
-                    },
-                }));
-
-                log.log(&format!("download failed: {:?} ( request json: {:?})", cmd, ev));
-            }
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
         }
+        let req: Request = match serde_json::from_str(&line) {
+            Ok(req) => req,
+            Err(e) => {
+                agent.log.log(&format!("ignoring malformed request {:?}: {}", line, e));
+                continue;
+            }
+        };
+        match req.event.as_str() {
+            "init" => {
+                if req.concurrent && req.concurrenttransfers > 1 && !agent.dest.local {
+                    agent.log.log(&format!(
+                        "warning: git-lfs runs up to {} agents at once, each with its own ssh connection; \
+                         set `git config lfs.customtransfer.<name>.concurrent false`",
+                        req.concurrenttransfers
+                    ));
+                }
+                match agent.connect() {
+                    Ok(()) => println!("{{}}"),
+                    Err(message) => {
+                        agent.log.log(&format!("init failed: {}", message));
+                        println!("{}", json!({"error": {"code": 32, "message": message}}));
+                    }
+                }
+            }
+            "upload" | "download" => agent.transfer(&req),
+            "terminate" => break,
+            other => agent.log.log(&format!("ignoring unknown event {:?}", other)),
+        }
+    }
+
+    agent.disconnect();
+    let s = &agent.stats;
+    if s.uploaded + s.downloaded + s.failed > 0 {
+        agent.log.log(&format!(
+            "session done in {:.3}s: uploaded {}, downloaded {}, failed {}, {} bytes, ssh connections {}",
+            started.elapsed().as_secs_f64(),
+            s.uploaded,
+            s.downloaded,
+            s.failed,
+            s.bytes,
+            agent.connects
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote(host: &str, port: Option<&str>, dir: &str) -> Destination {
+        Destination { local: false, host: host.to_string(), port: port.map(str::to_string), dir: dir.to_string() }
+    }
+
+    fn local(dir: &str) -> Destination {
+        Destination { local: true, host: String::new(), port: None, dir: dir.to_string() }
+    }
+
+    #[test]
+    fn destinations() {
+        let cases = [
+            ("anno-git-lfs-server:git-lfs/Karatsu_ue5", remote("anno-git-lfs-server", None, "git-lfs/Karatsu_ue5")),
+            ("anno-git-lfs-server:~/git-lfs/Karatsu_ue5/", remote("anno-git-lfs-server", None, "git-lfs/Karatsu_ue5")),
+            ("user@server.example.com:/home/git/my-lfs-files", remote("user@server.example.com", None, "/home/git/my-lfs-files")),
+            ("host:", remote("host", None, ".")),
+            ("host:dir with space", remote("host", None, "dir with space")),
+            ("user@[::1]:lfs", remote("user@::1", None, "lfs")),
+            ("scp://user@host:2222/git-lfs/x", remote("user@host", Some("2222"), "git-lfs/x")),
+            ("scp://host//abs/path", remote("host", None, "/abs/path")),
+            ("/tmp/lfs", local("/tmp/lfs")),
+            ("./rel:odd", local("./rel:odd")),
+            ("plain-dir", local("plain-dir")),
+        ];
+        for (arg, want) in cases {
+            assert_eq!(parse_destination(arg), Ok(want), "{}", arg);
+        }
+        assert!(parse_destination("").is_err());
+        if cfg!(windows) {
+            assert_eq!(parse_destination(r"C:\lfs\store"), Ok(local(r"C:\lfs\store")));
+            assert_eq!(parse_destination("D:/lfs"), Ok(local("D:/lfs")));
+        }
+    }
+
+    #[test]
+    fn remote_paths() {
+        assert_eq!(remote_join(".", "abc"), "abc");
+        assert_eq!(remote_join("/", "abc"), "/abc");
+        assert_eq!(remote_join("git-lfs/x", "abc"), "git-lfs/x/abc");
+    }
+
+    #[test]
+    fn environment_values() {
+        assert_eq!(split_args(r#"-F "C:/my dir/config"  -p 2222"#), ["-F", "C:/my dir/config", "-p", "2222"]);
+    }
+
+    #[test]
+    fn timestamps_look_right() {
+        let t = timestamp();
+        assert_eq!(t.len(), 24, "{}", t);
+        assert!(t.starts_with("20") && t.ends_with('Z'), "{}", t);
     }
 }

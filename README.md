@@ -1,8 +1,12 @@
 # `git-lfs-agent-scp`
 
-A custom transfer agent for [`git-lfs`](https://git-lfs.github.com/) that uses [`scp`](https://www.openssh.com/) to transfer files.
+A custom transfer agent for [`git-lfs`](https://git-lfs.github.com/) that stores LFS objects in a plain directory on a server you can reach with [`ssh`](https://www.openssh.com/).
 This transfer agent makes it possible to use `git-lfs` in situations where the remote only speaks `ssh`.
 This is useful if you do not want to install a `git-lfs` server.
+
+The agent starts the system `ssh` **once per transfer session** (`ssh -s <host> sftp`) and moves every file over that single connection with SFTP.
+Connecting is left entirely to `ssh`, so your `~/.ssh/config` (host aliases, ports, keys, `ProxyJump`, ...) and `known_hosts` checks apply as usual.
+It does not rely on `ControlMaster`, so it behaves the same on Windows, macOS and Linux.
 
 ## Usage
 
@@ -16,16 +20,43 @@ $ git config lfs.customtransfer.scp.concurrent false # <4> REQUIRED
 ```
 1. tell `git-lfs` to use the transfer agent named "scp"
 2. tell `git-lfs` what the name of the program is of the transfer agent
-3. `$DESTINATION` is the destination to which `scp` will copy files tracked by `git-lfs` when running `$ git pull` and the place it will store files when running `$ git push`
+3. `$DESTINATION` is the place files tracked by `git-lfs` are stored when running `$ git push` and fetched from when running `$ git pull`
 4. **required**: tell `git-lfs` to run one agent process instead of several in parallel
 
-- **NOTE**: `$DESTINATION` can be set to anything `scp` understands.
+- **NOTE**: `$DESTINATION` has the same form as an `scp` target.
       As an example, `server.example.com:/home/git/my-lfs-files` ships files to a remote server over `ssh`.
+      A path that does not start with `/` is relative to the home directory on the server.
+      `scp://[user@]host[:port]/path` and a local directory are accepted too.
 
 ### Why `concurrent false` is required
 
-Without it `git-lfs` starts `lfs.concurrenttransfers` agent processes at the same time (8 by default), each opening its own ssh connections.
+Without it `git-lfs` starts `lfs.concurrenttransfers` agent processes at the same time (8 by default), and every process opens its own ssh connection.
 Shared hosting providers often limit simultaneous or frequent ssh connections and answer with `Connection closed` / `Connection reset by peer`, or lock you out for a while.
+With `concurrent false` a whole `git push` or `git lfs pull` uses exactly one ssh connection.
+The agent writes a warning to its log when it is started without this setting.
+
+## What the agent does
+
+- **One connection**: all uploads / downloads of a session share one ssh connection.
+
+### Log
+
+Errors, reconnects and a one line summary per session (including the number of ssh connections used) are appended to `~/.git-lfs-agent-scp/logs/errors.log`.
+Every line starts with a UTC timestamp and the process id of the agent. The same messages go to stderr, which `git-lfs` shows when run with `GIT_TRACE=1`.
+
+### Environment variables
+
+| variable | meaning | default |
+| --- | --- | --- |
+| `GIT_LFS_AGENT_SCP_SSH` | ssh program to run | `ssh` (first one in `PATH`) |
+| `GIT_LFS_AGENT_SCP_SSH_ARGS` | extra arguments for ssh, e.g. `-F /path/to/config` or `-p 2222` | none |
+| `GIT_LFS_AGENT_SCP_LOG` | log file | `~/.git-lfs-agent-scp/logs/errors.log` |
+
+### Notes
+
+- The server must offer the SFTP subsystem (every stock OpenSSH server does).
+- Authentication has to work without typing into the agent: use a key with `ssh-agent`, or a key without passphrase. Check with `ssh -s $HOST sftp </dev/null`.
+- On Windows a destination like `x:/dir` (one letter before the colon) is a drive path, as with `scp`.
 
 ## Install
 
