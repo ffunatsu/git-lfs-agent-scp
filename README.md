@@ -12,13 +12,20 @@ Configure your local git repository as follows
 $ git config lfs.standalonetransferagent scp # <1>
 $ git config lfs.customtransfer.scp.path git-lfs-agent-scp # <2>
 $ git config lfs.customtransfer.scp.args $DESTINATION # <3>
+$ git config lfs.customtransfer.scp.concurrent false # <4> REQUIRED
 ```
 1. tell `git-lfs` to use the transfer agent named "scp"
 2. tell `git-lfs` what the name of the program is of the transfer agent
 3. `$DESTINATION` is the destination to which `scp` will copy files tracked by `git-lfs` when running `$ git pull` and the place it will store files when running `$ git push`
+4. **required**: tell `git-lfs` to run one agent process instead of several in parallel
 
 - **NOTE**: `$DESTINATION` can be set to anything `scp` understands.
       As an example, `server.example.com:/home/git/my-lfs-files` ships files to a remote server over `ssh`.
+
+### Why `concurrent false` is required
+
+Without it `git-lfs` starts `lfs.concurrenttransfers` agent processes at the same time (8 by default), each opening its own ssh connections.
+Shared hosting providers often limit simultaneous or frequent ssh connections and answer with `Connection closed` / `Connection reset by peer`, or lock you out for a while.
 
 ## Install
 
