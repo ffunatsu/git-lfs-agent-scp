@@ -1,12 +1,14 @@
 use std::env;
 use std::io::{self, BufRead};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use simple_home_dir::expand_tilde;
-use file_rotate::{FileRotate, ContentLimit, suffix::AppendCount, compression::Compression};
 
 // event json examples
 // init
@@ -15,6 +17,8 @@ use file_rotate::{FileRotate, ContentLimit, suffix::AppendCount, compression::Co
 // { "event": "upload", "oid": "bf3e3e2af9366a3b704ae0c31de5afa64193ebabffde2091936ad2e7510bc03a", "size": 346232, "path": "/path/to/file.png", "action": { "href": "nfs://server/path", "header": { "key": "value" } } }
 // download
 // { "event": "download", "oid": "22ab5f63670800cc7be06dbed816012b0dc411e774754c7579467d2536a9cf3e", "size": 21245, "action": { "href": "nfs://server/path", "header": { "key": "value" } } }
+
+const MAX_LOG_SIZE: u64 = 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug)]
 struct EventInit {
@@ -117,28 +121,73 @@ fn respond(obj: Response) {
     println!("{}", json);
 }
 
-fn get_log_file_path() -> String {
-    let home_dir = expand_tilde("~/.git-lfs-agent-scp").unwrap();
-    let log_dir = home_dir.join("logs");
-    // create log dir if not exist
-    if !log_dir.exists() {
-        std::fs::create_dir_all(log_dir.clone()).unwrap();
-    }
-    let log_file_path = log_dir.join("errors.log");
-    log_file_path.to_str().unwrap().to_string()
+// ---------------------------------------------------------------------------
+// log
+
+/// Appends to a log file shared by all agent processes. Every message is one
+/// line written with a single append, so lines of parallel agents never mix,
+/// and every line carries the pid of the agent that wrote it.
+struct Logger {
+    file: Option<File>,
 }
 
-fn get_log_file() -> FileRotate<AppendCount> {
-    let log_file_path = get_log_file_path();
-    let log_file = FileRotate::new(
-        log_file_path.clone(),
-        AppendCount::new(3),
-        ContentLimit::Lines(1000),
-        Compression::None,
-        #[cfg(unix)]
-        None,
-    );
-    log_file
+impl Logger {
+    fn open() -> Logger {
+        let path = match env::var_os("GIT_LFS_AGENT_SCP_LOG") {
+            Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
+            _ => expand_tilde("~/.git-lfs-agent-scp").map(|h| h.join("logs").join("errors.log")),
+        };
+        let file = path.and_then(|path| {
+            if let Some(dir) = path.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            if fs::metadata(&path).map(|m| m.len() > MAX_LOG_SIZE).unwrap_or(false) {
+                // Best effort; fails harmlessly while another agent has the file open on Windows.
+                let mut old = path.clone().into_os_string();
+                old.push(".1");
+                let _ = fs::rename(&path, old);
+            }
+            OpenOptions::new().append(true).create(true).open(&path).ok()
+        });
+        Logger { file }
+    }
+
+    fn log(&self, message: &str) {
+        let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+        // git-lfs shows the agent's stderr when run with GIT_TRACE=1.
+        eprintln!("git-lfs-agent-scp: {}", message);
+        if let Some(mut file) = self.file.as_ref() {
+            let line = format!("{} [{}] {}\n", timestamp(), std::process::id(), message);
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+}
+
+/// UTC time as 2024-01-31T12:34:56.789Z.
+fn timestamp() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = now.as_secs() as i64;
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year,
+        month,
+        day,
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        now.subsec_millis()
+    )
 }
 
 fn get_event (ev: &Event) -> String {
@@ -172,6 +221,7 @@ fn main() {
 
     let scp_args = &args[1..];
     let scp_arg_str = scp_args.join(" ");
+    let log = Logger::open();
 
     // read stdin
     let stdin = io::stdin();
@@ -218,9 +268,7 @@ fn main() {
                     },
                 }));
 
-                // error log
-                let mut log_file = get_log_file();
-                writeln!(log_file, "upload failed: {:?} ( request json: {:?})", cmd, ev).unwrap();
+                log.log(&format!("upload failed: {:?} ( request json: {:?})", cmd, ev));
             }
         } else if event == "download" {
             let ev = match obj {
@@ -255,9 +303,7 @@ fn main() {
                     },
                 }));
 
-                // error log
-                let mut log_file = get_log_file();
-                writeln!(log_file, "download failed: {:?} ( request json: {:?})", cmd, ev).unwrap();
+                log.log(&format!("download failed: {:?} ( request json: {:?})", cmd, ev));
             }
         }
     }
