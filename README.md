@@ -40,6 +40,7 @@ The agent writes a warning to its log when it is started without this setting.
 - **One connection**: all uploads / downloads of a session share one ssh connection.
 - **Skips what is already there**: before uploading, the size of the file on the server is checked; if it matches, nothing is sent.
 - **No half written files**: uploads go to `<oid>.tmp-<random>` and are renamed to `<oid>` only when complete.
+- **Reconnects**: when the connection drops, the agent waits and reconnects (after 5s, 10s, 20s, 40s and 60s), then repeats the interrupted file. After that it gives up and reports the error to `git-lfs`.
 
 ### Log
 
@@ -52,6 +53,7 @@ Every line starts with a UTC timestamp and the process id of the agent. The same
 | --- | --- | --- |
 | `GIT_LFS_AGENT_SCP_SSH` | ssh program to run | `ssh` (first one in `PATH`) |
 | `GIT_LFS_AGENT_SCP_SSH_ARGS` | extra arguments for ssh, e.g. `-F /path/to/config` or `-p 2222` | none |
+| `GIT_LFS_AGENT_SCP_RETRY_DELAYS` | waits before each reconnect attempt, e.g. `10s,30s,60s`; empty disables reconnecting | `5s,10s,20s,40s,60s` |
 | `GIT_LFS_AGENT_SCP_LOG` | log file | `~/.git-lfs-agent-scp/logs/errors.log` |
 
 ### Notes

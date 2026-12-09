@@ -7,6 +7,7 @@
 mod sftp;
 
 use std::env;
+use std::fmt::Display;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -217,7 +218,7 @@ struct Conn {
 }
 
 impl Conn {
-    fn open(ssh: &str, extra_args: &[String], dest: &Destination) -> Result<Conn, String> {
+    fn open(ssh: &str, extra_args: &[String], dest: &Destination) -> Result<Conn, Failure> {
         let mut cmd = Command::new(ssh);
         // ssh uses the first value it sees for an option, so user supplied
         // arguments go first and win over the defaults below.
@@ -236,7 +237,7 @@ impl Conn {
         }
         cmd.args(["-s", "--", &dest.host, "sftp"]);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start {:?}: {}", ssh, e))?;
+        let mut child = cmd.spawn().map_err(|e| Failure::Fatal(format!("cannot start {:?}: {}", ssh, e)))?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
@@ -266,7 +267,7 @@ impl Conn {
             Ok(sftp) => Ok(Conn { child, sftp, stderr_tail, stderr_done }),
             Err(e) => {
                 let how = reap(child, &stderr_tail, &stderr_done);
-                Err(format!("cannot open sftp session on {}: {} ({})", dest.host, e, how))
+                Err(Failure::Lost(format!("cannot open sftp session on {}: {} ({})", dest.host, e, how)))
             }
         }
     }
@@ -307,6 +308,27 @@ fn reap(mut child: Child, tail: &Mutex<Vec<u8>>, stderr_done: &mpsc::Receiver<()
 // ---------------------------------------------------------------------------
 // agent
 
+enum Failure {
+    /// Reconnecting cannot fix this.
+    Fatal(String),
+    /// The connection is gone; worth another try after reconnecting.
+    Lost(String),
+}
+
+impl From<sftp::Error> for Failure {
+    fn from(e: sftp::Error) -> Failure {
+        if e.is_connection_lost() {
+            Failure::Lost(e.to_string())
+        } else {
+            Failure::Fatal(e.to_string())
+        }
+    }
+}
+
+fn fatal(e: impl Display) -> Failure {
+    Failure::Fatal(e.to_string())
+}
+
 #[derive(Default)]
 struct Stats {
     uploaded: u64,
@@ -320,10 +342,13 @@ struct Agent {
     dest: Destination,
     ssh: String,
     ssh_args: Vec<String>,
+    delays: Vec<Duration>,
     log: Logger,
     conn: Option<Conn>,
     connects: u32,
     dir_ready: bool,
+    /// Temporary files of interrupted uploads, to delete once reconnected.
+    stale: Vec<String>,
     stats: Stats,
 }
 
@@ -332,7 +357,7 @@ impl Agent {
         &mut self.conn.as_mut().expect("connected").sftp
     }
 
-    fn connect(&mut self) -> Result<(), String> {
+    fn connect(&mut self) -> Result<(), Failure> {
         if self.dest.local || self.conn.is_some() {
             return Ok(());
         }
@@ -345,18 +370,47 @@ impl Agent {
         self.conn.take().map_or_else(|| "not connected".to_string(), Conn::close)
     }
 
+    /// Runs `op`, reconnecting and retrying when the ssh connection is lost.
+    /// Errors reported by a server that is still answering are returned as is.
+    fn retry<T>(&mut self, what: &str, mut op: impl FnMut(&mut Agent) -> Result<T, Failure>) -> Result<T, String> {
+        let mut attempt = 0;
+        loop {
+            let problem = match self.connect().and_then(|_| op(self)) {
+                Ok(value) => return Ok(value),
+                Err(Failure::Fatal(message)) => return Err(message),
+                Err(Failure::Lost(message)) if self.conn.is_some() => format!("{} ({})", message, self.disconnect()),
+                Err(Failure::Lost(message)) => message,
+            };
+            if attempt >= self.delays.len() {
+                return Err(format!("giving up after {} attempts: {}", attempt + 1, problem));
+            }
+            let delay = self.delays[attempt];
+            self.log.log(&format!(
+                "{}: connection problem (attempt {}/{}), retrying in {:?}: {}",
+                what,
+                attempt + 1,
+                self.delays.len() + 1,
+                delay,
+                problem
+            ));
+            thread::sleep(delay);
+            attempt += 1;
+        }
+    }
+
     /// Stores the file as `<dir>/<oid>`. An object that is already there with
     /// the right size is left alone. New objects are written under a temporary
     /// name and renamed, so a half written file never has the final name.
     fn upload(&mut self, req: &Request) -> Result<Option<String>, String> {
         let path = req.path.as_deref().ok_or("upload request without a path")?;
         let size = fs::metadata(path).map_err(|e| format!("{}: {}", path, e))?.len();
-        self.connect()?;
-        let skipped = if self.dest.local {
-            self.upload_local(path, &req.oid, size)?
-        } else {
-            self.upload_remote(path, &req.oid, size).map_err(|e| e.to_string())?
-        };
+        let skipped = self.retry(&format!("upload {}", req.oid), |agent| {
+            if agent.dest.local {
+                agent.upload_local(path, &req.oid, size)
+            } else {
+                agent.upload_remote(path, &req.oid, size)
+            }
+        })?;
         if skipped {
             self.stats.skipped += 1;
         } else {
@@ -366,7 +420,15 @@ impl Agent {
         Ok(None)
     }
 
-    fn upload_remote(&mut self, path: &str, oid: &str, size: u64) -> sftp::Result<bool> {
+    fn upload_remote(&mut self, path: &str, oid: &str, size: u64) -> Result<bool, Failure> {
+        while let Some(tmp) = self.stale.pop() {
+            if let Err(e) = self.sftp().remove(&tmp) {
+                if e.is_connection_lost() {
+                    self.stale.push(tmp);
+                    return Err(e.into());
+                }
+            }
+        }
         let dst = remote_join(&self.dest.dir, oid);
         if let Some(attrs) = self.sftp().stat(&dst)? {
             if attrs.is_regular_file() && attrs.size == Some(size) {
@@ -384,10 +446,10 @@ impl Agent {
             Err(e) => Err(e),
         };
         if let Err(e) = result {
-            if !e.is_connection_lost() {
-                let _ = self.sftp().remove(&tmp);
+            if e.is_connection_lost() || self.sftp().remove(&tmp).is_err() {
+                self.stale.push(tmp);
             }
-            return Err(e);
+            return Err(e.into());
         }
         Ok(false)
     }
@@ -416,13 +478,13 @@ impl Agent {
         }
     }
 
-    fn upload_local(&mut self, path: &str, oid: &str, size: u64) -> Result<bool, String> {
+    fn upload_local(&mut self, path: &str, oid: &str, size: u64) -> Result<bool, Failure> {
         let dir = PathBuf::from(&self.dest.dir);
         let dst = dir.join(oid);
         if fs::metadata(&dst).map(|m| m.is_file() && m.len() == size).unwrap_or(false) {
             return Ok(true);
         }
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&dir).map_err(fatal)?;
         let tmp = dir.join(format!("{}.tmp-{}", oid, unique_suffix()));
         let copied = (|| {
             let mut src = File::open(path)?;
@@ -433,47 +495,48 @@ impl Agent {
         })();
         if let Err(e) = copied {
             let _ = fs::remove_file(&tmp);
-            return Err(e.to_string());
+            return Err(fatal(e));
         }
         Ok(false)
     }
 
     /// Fetches `<dir>/<oid>` into a temporary file for git-lfs.
     fn download(&mut self, req: &Request) -> Result<Option<String>, String> {
-        self.connect()?;
+        let (path, size) = self.retry(&format!("download {}", req.oid), |agent| {
+            agent.download_once(&req.oid)
+        })?;
+        self.stats.downloaded += 1;
+        self.stats.bytes += size;
+        Ok(Some(path))
+    }
+
+    fn download_once(&mut self, oid: &str) -> Result<(String, u64), Failure> {
         let mut tmp = tempfile::Builder::new()
             .prefix("git-lfs-agent-scp-")
             .tempfile()
-            .map_err(|e| e.to_string())?; // deleted again on every error path below
-        let size = if self.dest.local {
-            let mut src = File::open(PathBuf::from(&self.dest.dir).join(&req.oid)).map_err(|e| e.to_string())?;
-            copy(&mut src, tmp.as_file_mut()).map_err(|e| e.to_string())?
-        } else {
-            self.download_remote(&req.oid, tmp.as_file_mut()).map_err(|e| e.to_string())?
-        };
-        let (file, path) = tmp.keep().map_err(|e| e.to_string())?;
-        drop(file); // git-lfs moves the file, which needs it closed on Windows
-        self.stats.downloaded += 1;
-        self.stats.bytes += size;
-        Ok(Some(path.to_string_lossy().into_owned()))
-    }
+            .map_err(fatal)?; // deleted again on every error path below
 
-    fn download_remote(&mut self, oid: &str, out: &mut File) -> sftp::Result<u64> {
-        let src = remote_join(&self.dest.dir, oid);
-        let sftp = self.sftp();
-        let size = match sftp.stat(&src)? {
-            Some(attrs) => attrs.size.unwrap_or(0),
-            None => {
-                let message = format!("{} is not on the server", src);
-                return Err(sftp::Error::Status { code: sftp::FX_NO_SUCH_FILE, message });
+        let out = tmp.as_file_mut();
+        let size = if self.dest.local {
+            let mut src = File::open(PathBuf::from(&self.dest.dir).join(oid)).map_err(fatal)?;
+            copy(&mut src, out).map_err(fatal)?
+        } else {
+            let src = remote_join(&self.dest.dir, oid);
+            let sftp = self.sftp();
+            let size = match sftp.stat(&src)? {
+                Some(attrs) => attrs.size.ok_or_else(|| fatal("server does not report the file size"))?,
+                None => return Err(fatal(format!("{} is not on the server", src))),
+            };
+            let handle = sftp.open(&src, sftp::OPEN_READ)?;
+            let read = sftp.read_to(&handle, size, out, &mut |_| {});
+            if !matches!(&read, Err(e) if e.is_connection_lost()) {
+                sftp.close(&handle)?;
             }
+            read?
         };
-        let handle = sftp.open(&src, sftp::OPEN_READ)?;
-        let read = sftp.read_to(&handle, size, out, &mut |_| {});
-        if !matches!(&read, Err(e) if e.is_connection_lost()) {
-            sftp.close(&handle)?;
-        }
-        read
+        let (file, path) = tmp.keep().map_err(fatal)?;
+        drop(file); // git-lfs moves the file, which needs it closed on Windows
+        Ok((path.to_string_lossy().into_owned(), size))
     }
 
     fn transfer(&mut self, req: &Request) {
@@ -540,6 +603,21 @@ fn split_args(s: &str) -> Vec<String> {
     args
 }
 
+/// How long to wait before each reconnect attempt, e.g. "5s,10s,500ms".
+fn retry_delays() -> Vec<Duration> {
+    match env::var("GIT_LFS_AGENT_SCP_RETRY_DELAYS") {
+        Ok(v) => v.split(',').filter_map(|f| parse_duration(f.trim())).collect(),
+        Err(_) => [5, 10, 20, 40, 60].into_iter().map(Duration::from_secs).collect(),
+    }
+}
+
+fn parse_duration(s: &str) -> Option<Duration> {
+    if let Some(ms) = s.strip_suffix("ms") {
+        return ms.trim().parse().ok().map(Duration::from_millis);
+    }
+    s.strip_suffix('s').unwrap_or(s).trim().parse().ok().map(Duration::from_secs)
+}
+
 // ---------------------------------------------------------------------------
 
 fn main() {
@@ -574,10 +652,12 @@ fn main() {
         dest,
         ssh: env::var("GIT_LFS_AGENT_SCP_SSH").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "ssh".to_string()),
         ssh_args: split_args(&env::var("GIT_LFS_AGENT_SCP_SSH_ARGS").unwrap_or_default()),
+        delays: retry_delays(),
         log,
         conn: None,
         connects: 0,
         dir_ready: false,
+        stale: Vec::new(),
         stats: Stats::default(),
     };
     let started = Instant::now();
@@ -604,7 +684,7 @@ fn main() {
                         req.concurrenttransfers
                     ));
                 }
-                match agent.connect() {
+                match agent.retry("init", |_| Ok(())) {
                     Ok(()) => println!("{{}}"),
                     Err(message) => {
                         agent.log.log(&format!("init failed: {}", message));
@@ -681,6 +761,10 @@ mod tests {
     #[test]
     fn environment_values() {
         assert_eq!(split_args(r#"-F "C:/my dir/config"  -p 2222"#), ["-F", "C:/my dir/config", "-p", "2222"]);
+        assert_eq!(parse_duration("200ms"), Some(Duration::from_millis(200)));
+        assert_eq!(parse_duration("5s"), Some(Duration::from_secs(5)));
+        assert_eq!(parse_duration("7"), Some(Duration::from_secs(7)));
+        assert_eq!(parse_duration("x"), None);
     }
 
     #[test]
